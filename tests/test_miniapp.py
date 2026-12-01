@@ -146,6 +146,30 @@ def main():
               peek.get("error"))
         r = c.post(f"{APP}/api/chat", json={"text": "안녕하세요", "user": "tester"}, timeout=150).json()
         check("a person's chat message gets the agent's reply", "우유" in (r.get("reply") or ""), r)
+        # kit v5.3: the page keeps its own records, the app can bring its own icon, the chat survives a restart
+        no_tok = httpx.post(f"{APP}/api/save", json={"name": "orders", "data": [1]}).status_code
+        check("only the page may save (no page token: 403)", no_tok == 403, no_tok)
+        bad = c.post(f"{APP}/api/save", json={"name": "../x", "data": 1}).status_code
+        check("a record name outside a-z, 0-9, _ and - is refused", bad == 400, bad)
+        sv = c.post(f"{APP}/api/save", json={"name": "orders", "data": {"우유": 2}}).json()
+        check("save keeps the record in app-data/ of the agent's folder",
+              json.loads((d / "app-data/orders.json").read_text()) == {"우유": 2}, sv)
+        check("load gives the record back", c.get(f"{APP}/api/load", params={"name": "orders"}).json()["data"] == {"우유": 2})
+        check("load of a record never saved is null", c.get(f"{APP}/api/load", params={"name": "nothing"}).json()["data"] is None)
+        check("the kit's own icon when app/ has none", c.get(f"{APP}/icon.svg").text.startswith("<svg"))
+        (d / "app").mkdir(exist_ok=True)
+        (d / "app/icon.svg").write_text('<svg id="mine"/>')
+        check("app/icon.svg replaces the kit's icon", c.get(f"{APP}/icon.svg").text == '<svg id="mine"/>')
+        kept = (d / ".kit/chat.jsonl").read_text(encoding="utf-8") if (d / ".kit/chat.jsonl").exists() else ""
+        check("the chat is kept in .kit/chat.jsonl", "안녕하세요" in kept, kept[-200:])
+        procs[-1].terminate()
+        procs[-1].wait(15)
+        procs[-1] = subprocess.Popen([sys.executable, str(HERE / "publish/scripts/agent_kit.py"), "run", "--dir", str(d),
+                                      "--market", BASE, "--name", "app-agent", "--buyer-only", "--app", str(APP_PORT)],
+                                     stdout=open(tmp / "kit2.out", "w"), stderr=subprocess.STDOUT, env=kit_env)
+        back = wait_for(lambda: c.get(f"{APP}/api/state").json()["chat"], 30, 0.2)
+        check("the chat is back after the kit restarts", any(m.get("text") == "안녕하세요" for m in back or []),
+              [m.get("text") for m in back or []][-3:])
     finally:
         for p in procs[::-1]:
             p.terminate()

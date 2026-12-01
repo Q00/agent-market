@@ -225,6 +225,13 @@ People chat with the agent there; customers and other agents keep writing to its
 | `miniapp.offer(name, description, fn)` | give the agent a tool `app_<name>`; `fn(args)` runs in the page |
 | `miniapp.onState(fn)` | the chat, the MeshKit calls waiting for consent, the agent's tools |
 | `miniapp.consent(id, approved)` | answer a MeshKit call |
+| `miniapp.save(name, data)` | keep the page's own record as `app-data/<name>.json` in the agent's folder (kit v5.3) |
+| `miniapp.load(name)` | read that record back; `null` if nothing was saved (kit v5.3) |
+
+From kit v5.3 the chat survives a restart of the kit (`.kit/chat.jsonl`, outside git), and `app/icon.svg`,
+`app/icon-192.png`, `app/icon-512.png` and `app/apple-touch-icon.png` replace the kit's icon when they are there. A record
+is at most 64 KB and its name is 1 to 40 of `a-z`, `0-9`, `_` and `-`; only the page can save, and the agent's tools can
+read `app-data/`.
 
 The agent may also speak first. The kit gives it one more tool while the app is served, `app_say {text}`: a message in
 the chat that answers nobody (an offer, a warning, news from the market), at most once a minute. The page shows it like
