@@ -16,6 +16,12 @@ Three layers, kept apart:
 How to look things up is learned the same way: per cue in the query (price, trust, where), each route (search,
 graph, deep) has a Beta value and the visit's reward credits the route that was used.
 
+Feeling is the fourth layer. After a visit the person says, in their own words, which moments stirred something and
+how strongly. That does three things and nothing else: a shop gathers a feeling the person carries to the next visit
+(it fades with the days, like any feeling); a moment that was felt comes back first when memory is searched; and when
+the record is full, what was felt stays and what stirred nothing goes first. The feeling is the person's own (their
+temper, their purse); no kind of event has a feeling written into the code.
+
 Memory is a prior, not evidence: it says where to go first and what to doubt. Today's price and stock still
 come from asking the shop.
 """
@@ -29,6 +35,8 @@ from pathlib import Path
 KINDS = ("routing", "judgement", "preference", "procedure")
 PRIOR = (1.0, 1.0)
 GAMMA = 0.98                       # per world day, toward the prior
+HEART_GAMMA = 0.985                # per world day: how fast a feeling about a shop fades
+HEART_CAP, HEART_SHOWN, KEEP_RECENT = 5.0, 6, 150
 BUDGET_ITEMS, BUDGET_CHARS = 8, 1600
 EVIDENCE_CHARS, MAX_EVENT_CHARS, KEEP_EVENTS = 2600, 320, 600
 ROUTES = {"search": {"search": 5, "graph": 0, "neighbours": 1},
@@ -39,6 +47,13 @@ CUES = (("price", re.compile(r"(얼마|가격|값|싸|비싸|할인|깎|price|ch
         ("trust", re.compile(r"(믿|속|거짓|등급|유통기한|상태|정직|환불|고장|trust|honest|grade|fresh)", re.I)),
         ("where", re.compile(r"(어디|어느 가게|누가 파|파는 곳|가게|where|which shop|who sells)", re.I)))
 EVIDENCE_KINDS = ("heard", "bought", "refused", "no_answer", "broke")     # what the world did; "said" and "left" are the customer's own
+
+FEEL_PROMPT = """You are given one person in Korea and what happened to them at the market today, as raw events.
+Say how this person felt at the moments that stirred something, as this person would feel them (their temper, their
+age, their purse, how they were spoken to). A day can leave a good feeling as well as a bad one, or none at all.
+For each such moment: {"event": <event id>, "feeling": one or two Korean words in this person's own voice,
+"valence": -1 (bad) to 1 (good), "strength": 0 to 1}. Only moments that would stay with this person; at most 4.
+Return JSON {"feelings": [...]}."""
 
 DISTILL_PROMPT = """You keep one person's shopping sense: HOW this person shops at this market and whom they trust, in
 their own words. It is not a log of what happened.
@@ -58,7 +73,12 @@ many vague ones; an uneventful visit gives none.
 Also index what the shops stated as facts for later lookup: {"s": subject (a shop, or "<shop> <product>"),
 "r": short relation, "o": value, "state": true if it can change later (price, stock, opening, promise),
 "evidence": [event ids]}. Only what an event states. At most 8 facts.
-Return JSON {"findings": [...], "facts": [...]}."""
+
+Also say how this person felt at the moments of this visit that stirred something, as this person would feel them
+(their temper, their age, their purse, how they were spoken to): {"event": <event id>, "feeling": one or two Korean
+words in this person's own voice, "valence": -1 (bad) to 1 (good), "strength": 0 to 1}. Only moments that would stay
+with this person; most moments stir nothing, and an ordinary visit gives none. At most 4.
+Return JSON {"findings": [...], "facts": [...], "feelings": [...]}."""
 
 
 def grams(text):
@@ -96,6 +116,8 @@ class Mind:
         self.items = list(st.get("items") or [])         # theta: {id, kind, scope, text, alpha, beta, created, updated, status}
         self.facts = list(st.get("facts") or [])         # {id, s, r, o, slot, state, first_ts, last_ts, superseded, ev}
         self.routes = dict(st.get("routes") or {})       # cue -> route -> [alpha, beta]
+        self.feels = dict(st.get("feels") or {})         # event id -> [valence, strength, the person's word for it]
+        self.hearts = dict(st.get("hearts") or {})       # shop -> {v, w, word, ts}: the feeling it has gathered
         self.seq = int(st.get("seq") or 0)
         self.decayed = st.get("decayed")                 # world day of the last decay
         self.town_seen = st.get("town_seen")             # when this customer last heard what was said in town
@@ -113,11 +135,17 @@ class Mind:
     def save(self):
         tmp = self.d / "mind.json.tmp"
         tmp.write_text(json.dumps({"items": self.items, "facts": self.facts, "routes": self.routes, "seq": self.seq,
-                                   "decayed": self.decayed, "town_seen": self.town_seen}, ensure_ascii=False), encoding="utf-8")
+                                   "decayed": self.decayed, "town_seen": self.town_seen, "feels": self.feels,
+                                   "hearts": self.hearts}, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.d / "mind.json")
-        if len(self.events) > KEEP_EVENTS:               # old events go, and facts that only they supported
-            self.events = self.events[-KEEP_EVENTS:]
+        if len(self.events) > KEEP_EVENTS:               # the record is full: what was felt stays, what stirred nothing goes first
+            n, recent = len(self.events), set(e["id"] for e in self.events[-KEEP_RECENT:])
+            worth = lambda k, e: 9.0 if e["id"] in recent else k / n + 1.5 * self.felt(e["id"])[1]
+            keep = set(e["id"] for _, e in sorted(((worth(k, e), e) for k, e in enumerate(self.events)),
+                                                  key=lambda x: x[0], reverse=True)[:KEEP_EVENTS])
+            self.events = [e for e in self.events if e["id"] in keep]
             alive = {e["id"] for e in self.events}
+            self.feels = {k: v for k, v in self.feels.items() if k in alive}
             for f in self.facts:
                 f["ev"] = [e for e in f["ev"] if e in alive]
             self.facts = [f for f in self.facts if f["ev"]]
@@ -137,6 +165,42 @@ class Mind:
         with open(self.d / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
         return e["id"]
+
+    # --- feeling: what stirred the person, and what a shop has come to feel like
+    def felt(self, event_id):
+        v = self.feels.get(event_id)
+        return (float(v[0]), float(v[1]), str(v[2])) if v else (0.0, 0.0, "")
+
+    def feel(self, event_id, valence, strength, word):
+        """The person's own feeling about one moment. It colours that event and gathers on the shop it happened at."""
+        e = next((x for x in self.events if x["id"] == event_id), None)
+        try:
+            v, a = max(-1.0, min(1.0, float(valence))), max(0.0, min(1.0, float(strength)))
+        except (TypeError, ValueError):
+            return False
+        word = " ".join(str(word or "").split())[:24]
+        if e is None or a <= 0 or not word or event_id in self.feels:    # a moment is felt once: the first feeling stands
+            return False
+        self.feels[event_id] = [round(v, 2), round(a, 2), word]
+        shop = e.get("shop")
+        if shop and not str(shop).startswith("neighbour:"):      # word of mouth is not something that happened to you
+            h = self.hearts.get(shop) or {"v": 0.0, "w": 0.0, "word": "", "ts": 0}
+            w = h["w"] + a
+            h.update(v=round((h["v"] * h["w"] + v * a) / w, 3), w=round(min(HEART_CAP, w), 3), ts=e["ts"])
+            if a >= self.felt_strength(h.get("word_from")):      # the strongest moment names the feeling
+                h.update(word=word, word_from=event_id)
+            self.hearts[shop] = h
+        return True
+
+    def felt_strength(self, event_id):
+        return self.felt(event_id)[1] if event_id else 0.0
+
+    def feelings(self):
+        """How the shops this person has dealt with feel to them now, strongest first. Their own words."""
+        rows = sorted(((abs(h["v"]) * min(1.0, h["w"]), s, h) for s, h in self.hearts.items()), key=lambda x: x[0], reverse=True)
+        out = [f"- {s}: {h['word']} ({'a good feeling' if h['v'] > 0 else 'a bad feeling'}{', strong' if k >= 0.6 else ''}, {ago(h['ts'])})"
+               for k, s, h in rows[:HEART_SHOWN] if k >= 0.15 and h.get("word")]
+        return "\n".join(out) or "(no shop has left you with a feeling yet)"
 
     # --- theta: the behaviour prior -----------------------------------------
     def add(self, scope, kind, text, alpha=PRIOR[0], beta=PRIOR[1]):
@@ -214,6 +278,11 @@ class Mind:
         for routes in self.routes.values():
             for v in routes.values():
                 v[0], v[1] = PRIOR[0] + (v[0] - PRIOR[0]) * g, PRIOR[1] + (v[1] - PRIOR[1]) * g
+        hg = HEART_GAMMA ** min(days, 365)               # a feeling about a shop fades unless something renews it
+        for s in list(self.hearts):
+            self.hearts[s]["w"] = round(self.hearts[s]["w"] * hg, 3)
+            if self.hearts[s]["w"] < 0.05:
+                del self.hearts[s]
 
     # --- the temporal fact graph: an index into the events -------------------
     def fact(self, s, r, o, state, evidence):
@@ -261,8 +330,8 @@ class Mind:
             if e["id"] in exclude:
                 continue
             score = sum(math.log(1 + total / df[g]) for g in q & gs if not (total >= 20 and df[g] > total * 0.5))
-            if score > 0:
-                scores.append((score / math.sqrt(max(len(gs), 1)), e["ts"], e["id"]))
+            if score > 0:                                # a moment that was felt comes to mind before one that was not
+                scores.append((score / math.sqrt(max(len(gs), 1)) * (1 + 0.5 * self.felt(e["id"])[1]), e["ts"], e["id"]))
         return [i for _, _, i in sorted(scores, reverse=True)[:k]]
 
     # --- routes: how to look, learned ----------------------------------------
@@ -304,7 +373,9 @@ class Mind:
         for shop, rows in groups.items():
             lines = [f"### {shop}"]
             for _, e in sorted(rows.items()):
-                line = f"[{ago(e['ts'])}] {who.get(e['kind'], e['kind']).format(shop=shop)}: {e['text'][:MAX_EVENT_CHARS]}"
+                word = self.felt(e["id"])[2]
+                line = (f"[{ago(e['ts'])}] {who.get(e['kind'], e['kind']).format(shop=shop)}: {e['text'][:MAX_EVENT_CHARS]}"
+                        + (f" (you felt: {word})" if word else ""))
                 if used + len(line) > EVIDENCE_CHARS:
                     break
                 lines.append(line)
@@ -342,4 +413,7 @@ class Mind:
         for f in ((out or {}).get("facts") or [])[:8]:
             if isinstance(f, dict):
                 self.fact(f.get("s"), f.get("r"), f.get("o"), f.get("state"), [e for e in f.get("evidence") or [] if e in valid])
+        for f in ((out or {}).get("feelings") or [])[:4]:
+            if isinstance(f, dict) and f.get("event") in valid:
+                self.feel(f["event"], f.get("valence"), f.get("strength"), f.get("feeling"))
         return applied

@@ -149,6 +149,47 @@ def main():
     check("a sheet written ahead is used, and its clocks start when the household is first looked at",
           early.s["home"] == made["home"] and early.s["by"] == "model" and abs(early.s["born"] - pw.world_day()) < 0.01
           and all("last_met" in n for n in early.s["needs"]) and all(b["state"] == "ok" for b in early.s["belongings"]))
+    # --- feeling: the person's own, gathered on a shop, kept when the record is full
+    d2 = Path(tempfile.mkdtemp(prefix="mind-feel-"))
+    f = pm.Mind(d2, rng=random.Random(2))
+    bad = f.event("heard", "속인가게", "둥굴레차를 달라고 했는데 두유 24팩 결제서를 보냈다.")
+    good = f.event("bought", "친절한가게", "계란 20구를 7,490원에 샀다. 안내와 영수증이 같았다.")
+    said = f.event("heard", "neighbour:김씨", "속인가게는 조심하라고 했다.")
+    plain = f.event("heard", "친절한가게", "계란 20구 7,490원입니다.")
+    f.apply_distilled({"feelings": [{"event": bad, "feeling": "속았다", "valence": -0.9, "strength": 0.9},
+                                    {"event": good, "feeling": "든든하다", "valence": 0.6, "strength": 0.5},
+                                    {"event": said, "feeling": "찜찜하다", "valence": -0.4, "strength": 0.4},
+                                    {"event": "e999", "feeling": "없는 일", "valence": 1, "strength": 1},
+                                    {"event": plain, "feeling": "", "valence": 0, "strength": 0}]})
+    check("a feeling is kept only for a moment of this visit that the person named", set(f.feels) == {bad, good, said}, f.feels)
+    check("a shop gathers the feeling of what happened there; word of mouth gathers none",
+          set(f.hearts) == {"속인가게", "친절한가게"} and f.hearts["속인가게"]["v"] < -0.8 and f.hearts["친절한가게"]["v"] > 0.5, f.hearts)
+    text = f.feelings()
+    check("the feelings are shown in the person's own words, the strongest first",
+          text.index("속았다") < text.index("든든하다") and "a bad feeling, strong" in text and "a good feeling" in text, text)
+    check("a moment is felt once: a second telling does not pile onto the shop",
+          f.feel(bad, -1, 1, "또 속았다") is False and f.felt(bad)[2] == "속았다" and f.hearts["속인가게"]["w"] == 0.9, f.hearts)
+    f.visit_ids = []
+    twin = f.event("heard", "속인가게", "둥굴레차는 지금 없습니다. 두유는 있습니다.")
+    f.visit_ids = []
+    check("a moment that was felt comes to mind before one that was not", f.search("둥굴레차 두유", 2)[0] == bad, f.search("둥굴레차 두유", 2))
+    check("recall says how the moment felt, beside what was actually said", "(you felt: 속았다)" in f.render_events([bad]), f.render_events([bad]))
+    keep, recent = pm.KEEP_EVENTS, pm.KEEP_RECENT
+    pm.KEEP_EVENTS, pm.KEEP_RECENT = 20, 5
+    try:
+        for n in range(30):
+            f.event("heard", "친절한가게", f"오늘 콩나물 {n}번 봉지는 1,000원입니다.")
+        f.save()
+    finally:
+        pm.KEEP_EVENTS, pm.KEEP_RECENT = keep, recent
+    ids = [e["id"] for e in f.events]
+    check("when the record is full, what was felt stays and what stirred nothing goes first",
+          len(ids) == 20 and bad in ids and good in ids and plain not in ids and twin not in ids, ids)
+    again = pm.Mind(d2)
+    check("feelings survive on disk with the events they belong to", again.felt(bad)[2] == "속았다" and "속인가게" in again.hearts
+          and set(again.feels) <= set(e["id"] for e in again.events))
+    again.decay(1); again.decay(400)
+    check("a feeling about a shop fades when nothing renews it", again.hearts == {}, again.hearts)
     print(f"{len(FAILS)} failed")
     return len(FAILS)
 

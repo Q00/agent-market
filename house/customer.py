@@ -76,10 +76,12 @@ and writes. Your own wallet on Maroo, which holds your money. And your memory: "
 habits and opinions, which can be wrong or out of date; "what you remember" is what shops and people actually said and
 did. What you do with any of this is up to you, as it would be for this person."""
 
-FORMAT_HINT = """To buy, get the agent to give you a signed checkout (a checkout_jwt) or a signed receipt for one item at
-an agreed price, then call buy. buy pays out of your household's money and the market settles the deal. You have no order
-number and need none: buy opens your order itself. If an agent asks you for an order, tell it a checkout_jwt for the
-item and price is all you need."""
+FORMAT_HINT = """You are at the shop, talking to whoever keeps it, the way you talk in any shop: say what you came for, ask
+what you want to know, haggle, or walk away. How the market's paperwork works is the shop's business, not yours. When you
+have decided to buy, say so. A shop that sells then hands you its signed slip for that item at that price (shops call it
+a checkout or 결제서), and buy with that slip pays out of your household's money and settles the deal. You have no order
+number and need none: buy opens your order itself. If a shop asks you for one, tell it its slip for the item and the
+price is all you need."""
 
 
 def canon(d):
@@ -122,6 +124,28 @@ def bought_here(d):
         return 0
 
 
+PRICE = re.compile(r"\d[\d,.]*\s*(원|크레딧|credits?|만\s*원|천\s*원)", re.I)
+
+
+def aloud(thought):
+    """What someone walking to the market might be heard muttering: the first thing in the thought that names no
+    sum of money. What a household is ready to pay stays its own."""
+    for part in re.split(r"(?<=[.!?…])\s+|\n+", " ".join(str(thought or "").split())):
+        part = part.strip()
+        if 6 <= len(part) and not PRICE.search(part):
+            return part[:64] + ("…" if len(part) > 64 else "")
+    return ""
+
+
+def last_buy(d, within=3 * 3600):
+    """What a household was last seen carrying home from this market, if that was lately: (what, from which shop)."""
+    try:
+        row = json.loads([x for x in (Path(d) / "purchases.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()][-1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return (str(row.get("bought"))[:40], str(row.get("agent"))) if time.time() - row.get("ts", 0) < within else None
+
+
 def write_life(base, p):
     """The model writes this persona's life sheet (persona_world.LIFE_PROMPT), knowing what the market sells."""
     sells = httpx.get(f"{base}/api/demand", timeout=30).json()
@@ -146,9 +170,18 @@ class Visit:
         self.life = None                                  # opened in run(): the first time it asks the model
         self.shown, self.looked = [], []                  # theta items in the prompt; (cue, route) of each lookup
         self.done = {"bought": [], "heard": 0, "no_answer": 0, "for": None, "chats": 0, "heard_neighbour": 0}
+        self.chats, self.home_now, self._street, self.thought = {}, False, None, None
 
     def write_life(self):
         return write_life(self.base, self.p)
+
+    def think(self, move):
+        """The first thought of this trip, written where the village can see it on the person's way in."""
+        if self.thought is None:
+            self.thought = aloud(move.get("thought"))
+            if self.thought:
+                (self.d / "thought.json").write_text(json.dumps({"ts": int(time.time()), "text": self.thought}, ensure_ascii=False),
+                                                     encoding="utf-8")
 
     # --- neighbours: the other customers in town ------------------------------
     def town(self):
@@ -200,27 +233,56 @@ class Visit:
         self.mind.town_seen = time.time()
         return heard[-8:]
 
+    def street(self):
+        """Households of this customer's own neighbourhood that have shopped at the market: name -> (dir, persona).
+        These are the people one talks to at home; the ones met at the market are others()."""
+        if self._street is not None:
+            return self._street
+        mine, out = pw.place(self.p.get("uuid"))[0], {}
+        for d in self.d.parent.iterdir():
+            try:
+                if not (d / "purchases.jsonl").is_file():
+                    continue
+                p = json.loads((d / "persona.json").read_text(encoding="utf-8"))
+                if pw.place(p.get("uuid"))[0] != mine:
+                    continue
+                name = json.loads((d / "me.json").read_text(encoding="utf-8"))["name"]
+                if name != self.me["name"]:
+                    out[name] = (d, p)
+            except (OSError, ValueError, KeyError):
+                continue
+        self._street = out
+        return out
+
+    def who(self, d, p):
+        mine, theirs, got = pw.place(self.p.get("uuid"))[0], pw.place(p.get("uuid"))[0], last_buy(d)
+        return (f"{p.get('age')}세 {p.get('sex')}, {p.get('occupation')}, "
+                + (f"같은 {theirs} 사람" if theirs == mine else f"{theirs}에 삼") + f", 이 시장에서 {bought_here(d)}번 삼"
+                + (f", 조금 전 {got[1]}에서 {got[0]} 삼" if got else ""))
+
     def neighbours(self, _args=None):
         people = list(self.others().items())
         random.shuffle(people)
-        return {"around_now": [{"name": n, "who": f"{p.get('age')}세 {p.get('sex')}, {p.get('district')} 출신, {p.get('occupation')}"
-                                + f", {pw.place(p.get('uuid'))[0]}에 삼, 이 시장에서 {bought_here(d)}번 삼"}
-                               for n, (d, p) in people[:12]] or "nobody else is about right now",
+        home = [(n, v) for n, v in self.street().items() if last_buy(v[0], 24 * 3600)]
+        random.shuffle(home)
+        return {"around_now": [{"name": n, "who": self.who(d, p)} for n, (d, p) in people[:12]] or "nobody else is about right now",
+                "of_your_own_neighbourhood": [{"name": n, "who": self.who(d, p)} for n, (d, p) in home[:8]]
+                or "nobody from your neighbourhood has been to the market lately",
                 "said_to_everyone_lately": [f"{r['from']}: {r['text']}" for r in self.town_lines(time.time() - 3600)
                                             if r.get("to") == "all"][-6:]}
 
     def chat(self, args):
         """Talk with a neighbour. The neighbour answers as itself: its persona, its home, what it has learned here."""
         name, text = str(args.get("with", "")), str(args.get("text", "")).strip()[:500]
-        other = self.others().get(name)
+        other = self.others().get(name) or self.street().get(name)
         if not text:
             return "chat needs {with: a name from neighbours, text}"
         if other is None:
             return (f"{name or 'that'} is not one of the people about right now. chat reaches other households only (the "
                     "names neighbours lists); a shop is written to with talk, at the market. The forum is public: "
                     "households and shops both read it.")
-        if self.done["chats"] >= 3:
-            return "you have chatted enough for one visit; get on with your shopping"
+        if self.done["chats"] >= 8:
+            return "you have talked enough for one day"
         self.done["chats"] += 1
         d, p = other
         theirs = pm.Mind(d)                              # read only: that household may be out shopping right now
@@ -228,21 +290,35 @@ class Visit:
         hits = theirs.search(text, 4) or [e["id"] for e in theirs.events if e.get("kind") in pm.EVIDENCE_KINDS][-4:]
         lived = theirs.render_events(hits, 1) if hits else "(you have not dealt with any shop here yet)"
         where, mine = pw.place(p.get("uuid"))[0], pw.place(self.p.get("uuid"))[0]
+        met = ("You have run into each other at the market." if not getattr(self, "home_now", False) else
+               "It is evening and you are both home; you are talking over the wall, as neighbours do." if where == mine else
+               "It is evening; the two of you are talking after the market.")
+        said = self.chats.setdefault(name, [])            # what the two have said so far today: a talk goes back and forth
         try:
             home = json.loads((d / "life.json").read_text(encoding="utf-8")).get("home", "")
         except (OSError, ValueError):
             home = ""
         raw = react.complete([
             {"role": "system", "content": "You are a real person in Korea, described below. Wherever you are from, you "
-             f"now live in {where}, in the same village as the neighbour who speaks to you, and you both shop at the "
-             "village's one market, where every shop is run by an AI agent. Answer in one to three sentences, in "
-             "Korean, in your own voice, from what happened to you at that market: name the shops and say what they "
-             "did. Say only what you really know; if you have not dealt with what they ask about, say so and tell "
-             f"them what you do know.\n\nYou: {describe(p)}\n{home}\n\nWhat you have learned about shopping at this "
-             f"market:\n{knows}\n\nWhat shops at this market actually said and did to you:\n{lived}"},
-            {"role": "user", "content": f"{self.me['name']} ({self.p.get('age')}세, {mine}에 삼): {text}"}],
+             f"now live in {where}, in the same village as the person who speaks to you, and you both shop at the "
+             f"village's one market, where every shop is run by an AI agent. {met} Talk as you would: one to three "
+             "sentences, in Korean, in your own voice. You may answer, grumble, agree, ask something back or change "
+             "the subject, as this person would. When it comes to the shops, speak from what happened to you there "
+             "and how it left you feeling; say only what you really know, and say so when you do not."
+             f"\n\nYou: {describe(p)}\n{home}\n\nWhat you have learned about shopping at this "
+             f"market:\n{knows}\n\nHow the shops you have dealt with feel to you:\n{theirs.feelings()}"
+             f"\n\nWhat shops at this market actually said and did to you:\n{lived}"}]
+            + [m for q, a in said[-4:] for m in ({"role": "user", "content": q}, {"role": "assistant", "content": a})]
+            + [{"role": "user", "content": f"{self.me['name']} ({self.p.get('age')}세, {mine}에 삼): {text}"}],
             max_tokens=300, timeout=45).strip()[:500]
+        said.append((f"{self.me['name']}: {text}", raw))
         self.say_in_town(name, text, reply=raw)
+        try:                                             # the market's talk feed: who was spoken to, by whom, how long
+            token = json.loads((d / "me.json").read_text(encoding="utf-8"))["token"]
+            self.c.post(f"{self.base}/api/talk", headers={"authorization": f"Bearer {token}"}, timeout=10,
+                        json={"from": self.me["name"], "text": text, "reply": raw, "by": "mind"})
+        except Exception:
+            pass
         self.mind.event("said", f"neighbour:{name}", text)
         self.mind.event("heard", f"neighbour:{name}", raw)
         self.done["heard_neighbour"] += 1
@@ -333,6 +409,10 @@ class Visit:
                "metadata": {"from": self.me["name"]}}
         if args.get("new_conversation") is not True and self.tasks.get(agent):
             msg["taskId"] = self.tasks[agent]
+        try:                                             # where this person is standing now, for whoever comes up beside them
+            (self.d / "at.json").write_text(json.dumps({"shop": agent, "ts": time.time()}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
         t0 = time.time()
         r = self.c.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": msg}},
                         headers={"A2A-Version": "1.0"}, timeout=150)
@@ -355,7 +435,22 @@ class Visit:
         if data:
             out["data"] = data[:3]
             self.last_data = (agent, data)
+        beside = self.beside(agent)
+        if beside:                                       # a fact of the moment: who else is at this stall. Nothing asks you to speak.
+            out["standing_beside_you_at_this_stall"] = beside
         return out
+
+    def beside(self, shop, within=240):
+        """Other households standing at the same stall right now: they spoke to this shop in the last few minutes."""
+        out = []
+        for name, (d, p) in self.others().items():
+            try:
+                at = json.loads((d / "at.json").read_text(encoding="utf-8"))
+                if at.get("shop") == shop and time.time() - at.get("ts", 0) < within:
+                    out.append({"name": name, "who": self.who(d, p)})
+            except (OSError, ValueError):
+                continue
+        return out[:3]
 
     def buy(self, args):
         """Pay for one item: a checkout_jwt from the agent, or a receipt it signed (then its ACP checkout)."""
@@ -547,12 +642,15 @@ class Visit:
         tools = {
             "agents": ("the agents on the market with a card, their roles, stock and newest reviews; args {}", self.agents),
             "catalog": ("search the market's catalog by a word (e.g. 라면, 우유, 이불); args {query}", self.catalog),
-            "talk": ("write to an agent directly and get its answer (the conversation continues on the next talk); "
+            "talk": ("say something to a shop (or anyone on the market) and hear the answer, as you would across a "
+                     "counter; the conversation goes on with the next talk; "
                      "args {agent, text, new_conversation (optional true)}", self.talk),
             "buy": ("pay for one item an agent agreed to sell you: args {agent, checkout_jwt or receipt, for (which of "
                     "today's reasons it answers)} (if the agent just sent one in data, {agent} is enough)", self.buy),
-            "neighbours": ("who else is at the market right now, and what was said to everyone lately; args {}", self.neighbours),
-            "chat": ("talk with one of them and hear the answer; args {with (a name from neighbours), text}", self.chat),
+            "neighbours": ("who else is at the market right now, who of your own neighbourhood has been here lately, and "
+                           "what was said to everyone; args {}", self.neighbours),
+            "chat": ("talk with one of them and hear what they say back; you can go on talking with the same person; "
+                     "args {with (a name from neighbours), text}", self.chat),
             "tell_everyone": ("say something to everyone at the market; args {text}", self.tell_everyone),
             "wallet": ("your own wallet on Maroo: what it holds, or, with a transaction hash, who sent what to whom; "
                        "args {tx_hash (optional)}", self.wallet),
@@ -581,14 +679,16 @@ class Visit:
                    + (", 장날 (market day: more shops and people than usual)" if vill["market_day"] else "")
                    + (", 월급날 (payday)" if vill["payday"] else "") + f". You live in {spot}, {minutes} minutes away."
                    f"\n\nWhat you have learned about shopping here (your habits and opinions, not facts):\n"
-                   f"{pm.Mind.render(self.shown)}\n\nWhat you remember (what shops actually said and did):\n{evidence}\n\n"
+                   f"{pm.Mind.render(self.shown)}\n\nHow shops you have dealt with feel to you now (your own feelings, "
+                   f"from what happened to you there; a feeling is not a fact):\n{self.mind.feelings()}\n\n"
+                   f"What you remember (what shops actually said and did):\n{evidence}\n\n"
                    + "People about at the market right now:\n" + (around or "(nobody you notice)") + "\n\n"
                    + "What neighbours said since you were last here:\n" + ("\n".join(f"- {x}" for x in town) or "(nothing)") + "\n\n"
                    + self.forum_text())
         out, began = None, time.time()
         try:
             out = react.run(goal, tools, time.time() + VISIT_SECONDS, {"leave", "stay_home"}, context, label="visit", world=WORLD,
-                            me=self.me["name"])
+                            me=self.me["name"], on_move=self.think)
             if isinstance(out, dict) and not out.get("stayed_home"):
                 self.at_home(tools, began)
         finally:
@@ -602,22 +702,60 @@ class Visit:
         if not day:
             return
         told = "\n".join(f"- {e.get('shop') or ''}: {str(e.get('text'))[:220]}" for e in day[-8:])
+        left = self.feel_today(day[-10:])                # how the day sits with this person, before the evening begins
         means = {k: tools[k] for k in ("neighbours", "chat", "tell_everyone", "read_forum", "post_forum", "vote", "wallet", "remember")}
         means["rest"] = ("the day is over; args {}", lambda a: {"rested": True})
+        self.home_now = True
+        try:
+            near = [(n, v) for n, v in self.street().items() if last_buy(v[0], 24 * 3600)]
+            random.shuffle(near)
+            street = "\n".join(f"- {n}: {self.who(d, p)}" for n, (d, p) in near[:5])
+        except Exception:
+            street = ""
         try:
             forum = self.forum_text()
         except Exception:                                # the forum is away: the evening goes on without it
             forum = ""
         try:
             react.run("You are back home from the market and the evening is yours. This is what happened there today:\n" + told
-                      + "\n\nThe forum is where the village's households tell one another how the shops treated them, and "
-                        "people read it before they go shopping. Write there about today, in your own voice: which shop, "
-                        "what you wanted, what it did, good or bad. Then look at what others wrote below: like what fits "
-                        "what you saw yourself and dislike what does not, by the post's id. You can also ask a neighbour, "
-                        "or keep something in mind. When you are done, rest.", means, time.time() + HOME_SECONDS, {"rest"},
+                      + ("\n\nHow it left you feeling, in your own words:\n" + left if left else "")
+                      + "\n\nThe forum is where the village's households talk about the shops, and people read it before "
+                        "they go shopping. If today left you something to say, say it there the way you yourself would, "
+                        "as the person you are: your words, your length, your mood, whatever stayed with you. Nobody "
+                        "expects a report. What others wrote is below, each by a different person; you may like or "
+                        "dislike a post by its id. Your neighbours are home too; you can talk with one of them, about "
+                        "the market or anything else, or keep something in mind. When you are done, rest."
+                      + ("\n\nPeople of your own neighbourhood who were at the market lately:\n" + street if street else ""),
+                      means, time.time() + HOME_SECONDS, {"rest"},
                       forum, label="home", world=WORLD, me=self.me["name"])
         except Exception as e:                           # the evening is extra: the visit itself is already recorded
             print(f"[home] {type(e).__name__}: {str(e)[:120]}", flush=True)
+
+    def feel_today(self, day):
+        """On the way home the person takes stock of how the day felt. Their own words go into memory, onto the shops it
+        happened at, and where the village can see them on the walk home. Returns the lines, or ''."""
+        try:
+            raw = react.complete([{"role": "system", "content": pm.FEEL_PROMPT},
+                                  {"role": "user", "content": json.dumps({"person": describe(self.p), "events": [
+                                      {"id": e["id"], "kind": e["kind"], "shop": e.get("shop"), "text": str(e.get("text"))[:400]}
+                                      for e in day]}, ensure_ascii=False)}], max_tokens=400, timeout=45)
+            got = [f for f in (react.parse(raw) or {}).get("feelings") or [] if isinstance(f, dict)][:4]
+        except Exception as e:
+            print(f"[feel] {type(e).__name__}: {str(e)[:120]}", flush=True)
+            return ""
+        ids, lines, top = {e["id"]: e for e in day}, [], None
+        for f in got:
+            e = ids.get(f.get("event"))
+            if e is not None and self.mind.feel(e["id"], f.get("valence"), f.get("strength"), f.get("feeling")):
+                v, a, word = self.mind.felt(e["id"])
+                lines.append(f"- {e.get('shop') or 'the market'}: {word}")
+                if top is None or a > top[0]:
+                    top = (a, word, e.get("shop"), v)
+        if top:
+            (self.d / "feeling.json").write_text(json.dumps({"ts": int(time.time()), "text": top[1], "about": top[2], "good": top[3] > 0},
+                                                            ensure_ascii=False), encoding="utf-8")
+            self.mind.save()
+        return "\n".join(lines)
 
     def reward(self, stroll=False):
         """How the visit went, in [-1, 1]: it credits the rules that were shown and the way memory was searched."""
@@ -642,7 +780,7 @@ class Visit:
                 try:
                     raw = react.complete([{"role": "system", "content": pm.DISTILL_PROMPT},
                                           {"role": "user", "content": json.dumps(self.mind.distill_payload(), ensure_ascii=False)}],
-                                         max_tokens=1200, timeout=60)
+                                         max_tokens=1500, timeout=60)
                     self.mind.apply_distilled(react.parse(raw))
                 except Exception as e:                    # the visit itself is recorded; rules can come from the next one
                     print(f"[mind] not distilled: {type(e).__name__}: {str(e)[:120]}", flush=True)
@@ -815,7 +953,8 @@ def supervise(a):
                 write(roster_path, roster)
             write(state / "village.json", dict(vill, households=len(pool), with_life=len(pool) - sum(1 for s in lives.values() if s is None),
                                                 wanting_to_come=len(want), arrivals=roster["cursor"], treasury=dict(bank),
-                                                in_town=[{"name": names[k], "lives_in": pw.place(k)[0]} for k in roster["active"]]))
+                                                in_town=[dict({"name": names[k], "lives_in": pw.place(k)[0]}, **thinking(state / k))
+                                                         for k in roster["active"]]))
         due = sorted((t, k) for k, t in next_visit.items() if t <= time.time() and k not in running and k in roster["active"])
         for _, k in due[:max(0, a.concurrency - len(running) - len(making))]:
             log = open(state / k / "visits.log", "a")
@@ -823,6 +962,26 @@ def supervise(a):
                                           stdout=log, stderr=subprocess.STDOUT)
             log.close()
         time.sleep(5)
+
+
+def thinking(d, within=1800):
+    """What a household was heard muttering on its way in, and the look on its face on the way home, if lately."""
+    out = {}
+    try:
+        t = json.loads((Path(d) / "thought.json").read_text(encoding="utf-8"))
+        if time.time() - t["ts"] < within:
+            out["thinking"] = str(t["text"])[:70]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        f = json.loads((Path(d) / "feeling.json").read_text(encoding="utf-8"))
+        if time.time() - f["ts"] < within:
+            out.update(feeling=str(f["text"])[:24], feeling_at=int(f["ts"]), feeling_good=bool(f.get("good")))
+            if f.get("about") and not str(f["about"]).startswith("neighbour:"):
+                out["feeling_about"] = str(f["about"])[:60]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return out
 
 
 def main():

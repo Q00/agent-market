@@ -62,7 +62,7 @@ def log_step(entry):
 
 
 def run(goal, tools, deadline, finishers, context="", label="run", strategic=False, world=WORLD, observation_limit=6000,
-        me=None):
+        me=None, on_move=None):
     """Run until a tool in finishers answers something other than None. tools: name -> (description, function(args)).
     A finisher that returns None has refused to finish, and what it printed through its observation is the reason.
     Returns the finisher's value, or None when the deadline passes first."""
@@ -82,6 +82,11 @@ def run(goal, tools, deadline, finishers, context="", label="run", strategic=Fal
             time.sleep(random.uniform(2, 6))             # try again: the agent decides, the code never decides for it
             continue
         move = parse(raw)
+        if on_move and move is not None:                 # whoever runs the agent may watch what it thinks; it changes nothing
+            try:
+                on_move(move)
+            except Exception:
+                pass
         messages.append({"role": "assistant", "content": raw})
         if move is None or move.get("action") not in tools:
             messages.append({"role": "user", "content": "Observation: that was not one JSON object naming a tool. "
